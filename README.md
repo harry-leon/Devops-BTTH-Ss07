@@ -1,48 +1,131 @@
-# Tự động hóa Quy trình Build và Test Spring Boot (Gradle) với PostgreSQL trên GitLab CI
+# Báo Cáo Thực Hành: Tự Động Hóa Build & Test Spring Boot (Gradle) Với PostgreSQL Trên CI/CD
 
 ## 1. Mục tiêu bài học
-- Sử dụng Gradle Wrapper (`./gradlew`) để biên dịch và chạy kiểm thử tự động trên CI.
-- Cấu hình `services` trong GitLab CI/CD để khởi tạo container PostgreSQL (`postgres:15-alpine`) phục vụ Integration Test.
-- Tối ưu hóa Caching cho thư mục `.gradle` nhằm tăng tốc độ build ở các lần chạy sau.
+- Sử dụng **Gradle Wrapper (`./gradlew`)** để biên dịch và chạy kiểm thử tự động trên môi trường CI/CD, đảm bảo tính nhất quán (*Reproducible Builds*).
+- Cấu hình **Service Container (`postgres:15-alpine`)** trong pipeline để khởi tạo Database PostgreSQL độc lập phục vụ **Integration Test** (kết nối, tạo bảng, `INSERT`/`SELECT` thật).
+- Tối ưu hóa tốc độ pipeline bằng **Gradle Caching** và lưu trữ sản phẩm đóng gói qua **Artifacts**.
+
+---
 
 ## 2. Cấu trúc dự án
+
 ```text
 .
-├── .gitlab-ci.yml                              # Cấu hình pipeline GitLab CI/CD (build & test)
-├── build.gradle                                # Cấu hình Gradle, Java 17 và PostgreSQL driver
-├── gradlew / gradlew.bat                       # Gradle Wrapper
-├── gradle/wrapper/                             # Gradle Wrapper JAR & properties
+├── .github/workflows/ci.yml                   # Pipeline GitHub Actions (build_project & run_tests)
+├── .gitlab-ci.yml                             # Cấu hình tham khảo cho GitLab CI/CD
+├── build.gradle                               # Cấu hình Java 17, Spring Data JPA, PostgreSQL Driver
+├── gradlew / gradlew.bat                      # Gradle Wrapper (Linux/macOS & Windows)
+├── gradle/wrapper/                            # Gradle Wrapper JAR & properties (Gradle 9.9.4)
 └── src/
-    ├── main/java/com/example/demo/             # Mã nguồn Spring Boot
+    ├── main/java/com/example/demo/
+    │   ├── DemoApplication.java               # Entry point Spring Boot
+    │   ├── Student.java                       # Entity ánh xạ bảng `students`
+    │   └── StudentRepository.java             # Spring Data JPA Repository
     └── test/
         ├── java/com/example/demo/
-        │   └── DemoApplicationTests.java       # Test class kích hoạt @ActiveProfiles("test")
+        │   └── DemoApplicationTests.java      # Integration Test CRUD với PostgreSQL
         └── resources/
-            └── application-test.properties     # Cấu hình kết nối PostgreSQL qua alias `postgres`
+            └── application-test.properties    # Cấu hình datasource cho profile `test`
 ```
 
-## 3. Hướng dẫn thực hiện nhanh
-1. **Kiểm tra local build (không chạy test vì DB `postgres` chỉ có trên CI):**
-   ```bash
-   ./gradlew assemble
-   ```
-2. **Đẩy mã nguồn lên GitLab:**
-   ```bash
-   git init
-   git add .
-   git commit -m "feat: setup Spring Boot Gradle project with PostgreSQL GitLab CI"
-   git remote add origin <URL_REPO_GITLAB>
-   git push -u origin main
-   ```
-3. **Quan sát Pipeline trên GitLab:**
-   - Vào **Build > Pipelines** để xem 2 job `build_project` và `run_tests`.
-   - Tải file `.jar` từ mục **Artifacts** của job `build_project`.
+---
 
-## 4. Trả lời câu hỏi mở rộng
-1. **Tại sao cần thêm `alias: postgres` ở phần `services`? Nếu bỏ dòng `alias` này đi, URL kết nối trong `application-test.properties` cần đổi thành gì?**
+## 3. Chi tiết triển khai
+
+### Bước 1: Cấu hình thư viện & Profile kết nối PostgreSQL
+- Trong `build.gradle`, khai báo `JavaLanguageVersion.of(17)`, `spring-boot-starter-data-jpa` và driver `runtimeOnly 'org.postgresql:postgresql'`.
+- Tạo `src/test/resources/application-test.properties`:
+  ```properties
+  spring.datasource.url=jdbc:postgresql://postgres:5432/testdb_ci
+  spring.datasource.username=testuser
+  spring.datasource.password=testpass
+  spring.datasource.driver-class-name=org.postgresql.Driver
+
+  spring.jpa.hibernate.ddl-auto=create-drop
+  spring.jpa.show-sql=true
+  spring.jpa.properties.hibernate.dialect=org.hibernate.dialect.PostgreSQLDialect
+  ```
+
+### Bước 2: Viết Integration Test kiểm chứng kết nối & CRUD
+- Tạo `Student.java` (`@Entity`, `@Table(name = "students")`) và `StudentRepository.java` (`extends JpaRepository<Student, Long>`).
+- Trong `DemoApplicationTests.java`, gắn `@ActiveProfiles("test")` để kích hoạt `application-test.properties` và kiểm thử ghi/đọc dữ liệu thật:
+  ```java
+  @SpringBootTest
+  @ActiveProfiles("test")
+  class DemoApplicationTests {
+      @Autowired
+      private StudentRepository studentRepository;
+
+      @Test
+      void testDatabaseConnectionAndCrud() {
+          Student saved = studentRepository.save(new Student("DevOps Student"));
+          assertThat(saved.getId()).isNotNull();
+          assertThat(studentRepository.findById(saved.getId()))
+                  .isPresent()
+                  .get()
+                  .extracting(Student::getName)
+                  .isEqualTo("DevOps Student");
+      }
+  }
+  ```
+
+### Bước 3: Cấu hình Pipeline CI/CD (`.github/workflows/ci.yml`)
+Pipeline gồm 2 job tách biệt:
+1. **`build_project`**:
+   - Cài đặt JDK 17 (`actions/setup-java@v4` với `cache: 'gradle'`).
+   - Cấp quyền `chmod +x gradlew` và chạy `./gradlew assemble --no-daemon` (chỉ biên dịch và đóng gói `.jar`, không chạy test).
+   - Upload `build/libs/*.jar` lên Artifacts (`spring-boot-jar`).
+2. **`run_tests`** (`needs: build_project`):
+   - Khởi tạo service container `postgres:15-alpine` với `POSTGRES_DB=testdb_ci`, `POSTGRES_USER=testuser`, `POSTGRES_PASSWORD=testpass`, healthcheck `pg_isready` và map port `5432:5432`.
+   - Truyền `SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/testdb_ci` và chạy `./gradlew test --no-daemon --info`.
+
+---
+
+## 4. Kết quả kiểm thử & Bằng chứng thực tế
+
+### 4.1. Khởi tạo PostgreSQL Service thành công
+```text
+Starting postgres service container
+  /usr/bin/docker pull postgres:15-alpine
+  ... --network-alias postgres -p 5432:5432 ... -e "POSTGRES_DB=testdb_ci" -e "POSTGRES_USER=testuser" -e "POSTGRES_PASSWORD=testpass"
+  healthy
+  postgres service is healthy.
+```
+
+### 4.2. Chứng minh Spring Boot kết nối & thao tác DB thật
+```text
+The following 1 profile is active: "test"
+HikariPool-1 - Added connection org.postgresql.jdbc.PgConnection@4e3ffd0
+Database JDBC URL [jdbc:postgresql://localhost:5432/testdb_ci]
+Database version: 15.20
+Hibernate: create table students (id bigint generated by default as identity, name varchar(255), primary key (id))
+DemoApplicationTests > testDatabaseConnectionAndCrud() STANDARD_OUT
+    Hibernate: insert into students (name) values (?)
+    Hibernate: select s1_0.id,s1_0.name from students s1_0 where s1_0.id=?
+Hibernate: drop table if exists students cascade
+BUILD SUCCESSFUL in 35s
+```
+
+### 4.3. Chứng minh tối ưu hóa Cache Gradle
+```text
+Cache hit for: setup-java-Linux-x64-gradle-ad5b3f8911e07f9a24b42b7cde9f6583fabe1a6f3625666d22a8e3e872261ae4
+Received 203697414 of 203697414 (100.0%), 267.6 MBs/sec
+Cache Size: ~194 MB (203697414 B)
+Cache restored successfully
+...
+Cache hit occurred on the primary key setup-java-Linux-x64-gradle-..., not saving cache.
+```
+- **Cache Hit (~194 MB):** Thư viện Gradle được khôi phục trong ~1 giây (`267.6 MBs/sec`) thay vì tải lại từ Maven Central.
+- **Artifact:** Xuất ra `spring-boot-jar` (44.6 MB) tại mục **Artifacts** của workflow.
+
+---
+
+## 5. Trả lời câu hỏi mở rộng
+
+1. **Tại sao cần thêm `alias: postgres` ở phần `services` (GitLab CI)? Nếu bỏ dòng `alias` này đi, URL kết nối trong `application-test.properties` cần đổi thành gì?**
    - `alias: postgres` đặt tên hostname cố định (`postgres`) cho container service trong mạng Docker của job CI, giúp ứng dụng kết nối ổn định qua `jdbc:postgresql://postgres:5432/testdb_ci`.
-   - Nếu bỏ `alias`, GitLab Runner sẽ tự động tạo hostname từ tên image (ví dụ `postgres:15-alpine` trở thành `postgres-15-alpine` hoặc `postgres__15-alpine` tùy phiên bản Runner), nên `application-test.properties` phải đổi `postgres` thành hostname tự sinh tương ứng.
+   - Nếu bỏ `alias`, GitLab Runner sẽ tự động tạo hostname từ tên image (ví dụ `postgres:15-alpine` trở thành `postgres-15-alpine` hoặc `postgres__15-alpine` tùy phiên bản Runner), nên `application-test.properties` phải đổi `postgres` thành hostname tự sinh tương ứng. *(Trên GitHub Actions với `ubuntu-latest`, service container được map port ra `localhost:5432`).*
 
-2. **Sự khác biệt lớn nhất khi dùng `./gradlew assemble` thay vì `./gradlew build` ở job `build_project` là gì?**
+2. **Khi sử dụng `./gradlew assemble` thay vì `./gradlew build` ở job `build_project`, sự khác biệt lớn nhất về mặt quy trình là gì?**
    - `./gradlew assemble` chỉ biên dịch mã nguồn và đóng gói artifact (`.jar`), **không chạy test**.
-   - `./gradlew build` sẽ chạy cả `assemble` lẫn `check` (bao gồm `test`). Vì job `build_project` không khởi tạo service PostgreSQL, dùng `assemble` giúp tách biệt rõ giai đoạn build và test, tránh lỗi kết nối DB và không chạy trùng lặp test ở cả 2 job.
+   - `./gradlew build` sẽ chạy cả `assemble` lẫn `check` (bao gồm `test`). Vì job `build_project` không khởi tạo service PostgreSQL, dùng `assemble` giúp tách biệt rõ giai đoạn build và test, tránh lỗi kết nối DB ở bước build và không chạy trùng lặp test ở cả 2 job.
