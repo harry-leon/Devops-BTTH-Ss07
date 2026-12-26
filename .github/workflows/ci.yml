@@ -67,4 +67,4 @@ jobs:
       - name: Run tests with PostgreSQL
         env:
           SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/testdb_ci
-        run: ./gradlew test --no-daemon
+        run: ./gradlew test --no-daemon --info
